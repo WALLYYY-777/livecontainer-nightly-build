@@ -1,0 +1,110 @@
+name: Build LiveContainer nightly (527ea7e) + SideStore with sign-in fixes
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['patches/**', '.github/workflows/build-lc-nightly-sidestore.yml']
+
+permissions:
+  contents: write
+
+env:
+  # The commits the patches were made for. LiveContainer is pinned to the nightly head.
+  SIDESTORE_COMMIT: 6c257acf15ef95a47759aaf4ff73819d5305d03a
+  LIVECONTAINER_COMMIT: 527ea7ec64b4a2ac9de4016cc7d20969a32e81f1
+
+jobs:
+  test:
+    name: Test the retry logic
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27.2"
+      - name: Get SideSign and apply the patch
+        run: |
+          git clone https://github.com/LiveContainer/SideStore SideStore
+          git -C SideStore checkout "$SIDESTORE_COMMIT"
+          git -C SideStore submodule update --init Dependencies/SideSign
+          git -C SideStore/Dependencies/SideSign apply "$GITHUB_WORKSPACE/patches/SideSign.patch"
+      - run: swift test --package-path SideStore/Dependencies/SideSign
+
+  build:
+    name: Build the IPA
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27.2"
+      - run: brew install ldid wget
+
+      - name: Get the sources and apply the patches
+        run: |
+          git clone https://github.com/LiveContainer/SideStore SideStore
+          git -C SideStore checkout "$SIDESTORE_COMMIT"
+          git -C SideStore submodule update --init --recursive
+          git -C SideStore apply "$GITHUB_WORKSPACE/patches/SideStore.patch"
+          git -C SideStore/Dependencies/SideSign apply "$GITHUB_WORKSPACE/patches/SideSign.patch"
+          git clone https://github.com/LiveContainer/LiveContainer LiveContainer
+          git -C LiveContainer checkout "$LIVECONTAINER_COMMIT"
+          git -C LiveContainer submodule update --init --recursive
+
+      - name: Build SideStore
+        run: make -C SideStore build fakesign ipa
+
+      - name: Build LiveContainer
+        working-directory: LiveContainer
+        run: |
+          xcodebuild archive -archivePath archive -scheme LiveContainer \
+            -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 -configuration Release
+
+      - name: Put the patched SideStore into LiveContainer
+        working-directory: LiveContainer
+        env:
+          scheme: LiveContainer
+          archive_path: archive
+        run: |
+          # The script normally downloads the unpatched nightly SideStore.
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('.github/build_github.sh')
+          s = p.read_text()
+          url = 'https://github.com/LiveContainer/SideStore/releases/download/nightly/SideStore.ipa'
+          line = 'wget ' + url
+          assert line in s, 'nightly build script no longer downloads SideStore the expected way'
+          s = s.replace(line, 'cp "$GITHUB_WORKSPACE/SideStore/SideStore.ipa" SideStore.ipa')
+          assert url not in s
+          p.write_text(s)
+          PY
+          sh .github/build_github.sh
+          # Fail if the packed SideStore is not the patched one.
+          unzip -p LiveContainer+SideStore.ipa 'Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/SideStore' > packed
+          grep -aq 'SignInFailover' packed
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveContainer+SideStore
+          path: LiveContainer/LiveContainer+SideStore.ipa
+          if-no-files-found: error
+
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum LiveContainer/LiveContainer+SideStore.ipa > SHA256SUMS.txt
+          cat > notes.md <<'EOF'
+          Unofficial build, not made or supported by the SideStore, LiveContainer or BariStore teams.
+
+          - LiveContainer: nightly commit 527ea7ec64b4a2ac9de4016cc7d20969a32e81f1 (2026-12-27)
+          - SideStore: 6c257acf with sign-in retry patches from itzzArshad/livecontainer-sidestore-fix (ported from BariStore, MIT)
+
+          Verify SHA256SUMS.txt before installing. Install with iLoader or BariStore.
+          EOF
+          gh release create "lc527ea7e-ssfix-r${{ github.run_number }}" \
+            --title "LiveContainer nightly 527ea7e + SideStore sign-in fixes" \
+            --notes-file notes.md \
+            LiveContainer/LiveContainer+SideStore.ipa SHA256SUMS.txt
