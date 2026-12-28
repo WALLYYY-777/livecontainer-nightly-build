@@ -1,0 +1,85 @@
+name: Build pinned LiveContainer nightly
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Check out the official nightly
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: LiveContainer/LiveContainer
+          ref: 527ea7ec64b4a2ac9de4016cc7d20969a32e81f1
+          submodules: recursive
+          path: source
+      - name: Check source and Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          test "$(git -C source rev-parse HEAD)" = 527ea7ec64b4a2ac9de4016cc7d20969a32e81f1
+          git -C source submodule status --recursive | tee artifacts/submodules.txt
+          if grep -Eq '^[+U-]' artifacts/submodules.txt; then exit 1; fi
+          developer=/Applications/Xcode_27.2.app/Contents/Developer
+          test -d "$developer"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$developer" xcodebuild -version | tee artifacts/xcode-version.txt
+          grep -qx 'Xcode 27.2' artifacts/xcode-version.txt
+          grep -qx 'Build version 27B52' artifacts/xcode-version.txt
+          git -C source log -1 --format='%H%n%cI%n%s' > artifacts/source.txt
+      - name: Resolve pinned Swift packages
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project LiveContainer.xcodeproj -scheme LiveContainer -onlyUsePackageVersionsFromResolvedFile -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" 2>&1 | tee "$GITHUB_WORKSPACE/artifacts/resolve.log"
+      - name: Archive the unchanged project
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          xcodebuild archive -archivePath "$RUNNER_TEMP/LiveContainer.xcarchive" -scheme LiveContainer -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 -configuration Release -onlyUsePackageVersionsFromResolvedFile -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" 2>&1 | tee "$GITHUB_WORKSPACE/artifacts/archive.log"
+      - name: Package and record the app
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/LiveContainer.xcarchive/Products/Applications/LiveContainer.app"
+          test -f "$app/Info.plist"
+          stage="$RUNNER_TEMP/ipa-stage"
+          mkdir -p "$stage/Payload"
+          ditto "$app" "$stage/Payload/LiveContainer.app"
+          (cd "$stage" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/artifacts/LiveContainer.ipa" Payload)
+          unzip -t artifacts/LiveContainer.ipa > artifacts/ipa-test.txt
+          (cd artifacts && shasum -a 256 LiveContainer.ipa > SHA256SUMS)
+          APP_PATH="$app" python3 - <<'PY'
+          import json, os, pathlib, plistlib, subprocess
+          app = pathlib.Path(os.environ['APP_PATH'])
+          with (app / 'Info.plist').open('rb') as f:
+              info = plistlib.load(f)
+          def children(name):
+              directory = app / name
+              return sorted(p.name for p in directory.iterdir()) if directory.is_dir() else []
+          provenance = {
+              'source_commit': subprocess.check_output(['git', '-C', 'source', 'rev-parse', 'HEAD'], text=True).strip(),
+              'xcode': subprocess.check_output(['xcodebuild', '-version'], text=True).strip(),
+              'runner_image_version': os.environ.get('ImageVersion'),
+              'run_id': os.environ.get('GITHUB_RUN_ID'),
+              'bundle_identifier': info.get('CFBundleIdentifier'),
+              'version': info.get('CFBundleShortVersionString'),
+              'build': info.get('CFBundleVersion'),
+              'frameworks': children('Frameworks'),
+              'extensions': children('PlugIns'),
+          }
+          pathlib.Path('artifacts/provenance.json').write_text(json.dumps(provenance, indent=2))
+          PY
+      - name: Upload build results and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: livecontainer-nightly
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
